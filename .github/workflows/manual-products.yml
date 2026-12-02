@@ -1,0 +1,74 @@
+name: Manual product build
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: manual-products
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PANEL_URL: https://panel.toolamal.com
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check queue
+        id: queue
+        env:
+          INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
+        run: |
+          if [ -z "$INGEST_TOKEN" ]; then echo "INGEST_TOKEN secret yoxdur"; exit 1; fi
+          body=$(curl -fsS -H "Authorization: Bearer $INGEST_TOKEN" "$PANEL_URL/api/manual-queue")
+          echo "$body"
+          if node -e "const j=JSON.parse(process.argv[1]); process.exit(j.job ? 0 : 1)" "$body"; then
+            echo "has=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "has=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout private project
+        if: steps.queue.outputs.has == '1'
+        uses: actions/checkout@v4
+        with:
+          repository: azsol2025/AI_Money_Worker
+          ssh-key: ${{ secrets.SSH_KEY }}
+
+      - uses: actions/setup-node@v4
+        if: steps.queue.outputs.has == '1'
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: cloud/package-lock.json
+
+      - name: Install dependencies
+        if: steps.queue.outputs.has == '1'
+        run: npm ci --prefix cloud
+
+      - name: Build worker assets and wasm
+        if: steps.queue.outputs.has == '1'
+        run: |
+          cd cloud
+          node build.mjs
+          cp dist/resvg.wasm src/resvg.wasm
+
+      - name: Bundle generator
+        if: steps.queue.outputs.has == '1'
+        run: |
+          ./cloud/node_modules/.bin/esbuild tools/manual_job.mjs \
+            --bundle --platform=node --format=esm \
+            --loader:.wasm=file --loader:.ttf=file \
+            --outfile=/tmp/manual_job.mjs --log-level=error
+
+      - name: Generate and upload
+        if: steps.queue.outputs.has == '1'
+        env:
+          INGEST_TOKEN: ${{ secrets.INGEST_TOKEN }}
+        run: node /tmp/manual_job.mjs
